@@ -87,11 +87,13 @@ Compile errors before: 0, after: 0 (same in every project)
 A run on [`samples/Lab`](samples/Lab), where each file is a trap for a rename tool, also shows what it leaves to you:
 
 ```
-Renamed, check by hand (4): the old name is still used where the compiler cannot see it
+Renamed, check by hand (5): the old name is still used where the compiler cannot see it
   Core/Account.cs:6  balance -> _balance
     Core/Account.cs:7  nameof now gives "_balance" instead of "balance"
   Core/Engine.cs:6  start -> Start
     Core/Engine.cs:7  .start on a dynamic value
+  Core/Helper.cs:6  calc -> Calc
+    App/Program.cs:16  "calc" in a string
   Core/Screen.cs:6  onClick -> OnClick
     Core/Screen.cs:7  "onClick" in a string
   Core/Setting.cs:6  level -> _level
@@ -110,7 +112,7 @@ Not renamed (2):
 
 \* Kavita has no naming rules, so the test added the usual ones: `_camelCase` private fields, camelCase locals and
 parameters, PascalCase methods, properties and types. Of the 10 to check by hand, 4 are `nameof` values that change,
-two of them authentication scheme names. The other 6 are strings with the old name in tests.
+two of them authentication scheme names. The other 6 are strings with the old name in tests, and all 6 turned out to be false alarms.
 
 Each run took from one to four minutes. Tested with the .NET SDK 10.0.403 and Microsoft.CodeAnalysis 5.0.0.
 

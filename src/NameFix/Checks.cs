@@ -195,7 +195,7 @@ public sealed class NameIndex
 
         if (strings.TryGetValue(oldName, out var literals))
         {
-            // Reflection needs the type first (typeof(T), GetType() inside T), so the file must name the type.
+            // Reflection needs the type first (typeof(T), GetType() inside T, Type.GetType("Ns.T")), so the file must name the type.
             var typeName = (symbol as INamedTypeSymbol ?? symbol.ContainingType)?.Name;
             foreach (var (doc, span) in literals.Where(l => CanSee(l.Doc)))
             {
@@ -269,8 +269,12 @@ public sealed class NameIndex
         if (!identifiers.TryGetValue(doc, out var names))
         {
             var syntax = (await original.GetDocument(doc)!.GetSyntaxRootAsync())!;
-            identifiers[doc] = names = syntax.DescendantTokens().Where(t => t.IsKind(SyntaxKind.IdentifierToken))
+            names = syntax.DescendantTokens().Where(t => t.IsKind(SyntaxKind.IdentifierToken))
                 .Select(t => t.ValueText).ToHashSet(StringComparer.Ordinal);
+            // A type can also be named inside a string, as in Type.GetType("Lab.Core.Helper, Core").
+            foreach (var t in syntax.DescendantTokens().Where(t => t.IsKind(SyntaxKind.StringLiteralToken)))
+                names.UnionWith(Regex.Split(t.ValueText, @"[^\w]+").Where(w => w.Length > 0));
+            identifiers[doc] = names;
         }
         return names.Contains(name);
     }

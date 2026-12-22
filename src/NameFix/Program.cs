@@ -12,6 +12,7 @@ public static class Program
         CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
 
         var options = Options.Parse(args);
+        var help = args.Any(a => a is "-h" or "--help");
         if (options is null)
         {
             Console.Error.WriteLine("""
@@ -24,7 +25,7 @@ public static class Program
                 Renames whose old name is still used by reflection, dynamic or nameof are listed to check by hand.
                 Exit code: 0 every name renamed and nothing to check, 2 some names not renamed or to check, 1 error.
                 """);
-            return 1;
+            return help ? 0 : 1;
         }
 
         MSBuildLocator.RegisterDefaults();

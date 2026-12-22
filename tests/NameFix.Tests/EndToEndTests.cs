@@ -163,11 +163,12 @@ public class EndToEndTests
         Assert.Contains("string IAction.Run()", Core("Action.cs"));
 
         // Renamed, but the old name is still used where the compiler cannot see it.
-        Assert.Contains("Renamed, check by hand (4)", output);
+        Assert.Contains("Renamed, check by hand (5)", output);
         Assert.Contains("Core/Account.cs:7  nameof now gives \"_balance\" instead of \"balance\"", output);
         Assert.Contains("App/Program.cs:8  \"level\" in a string", output);
         Assert.Contains("Core/Engine.cs:7  .start on a dynamic value", output);
         Assert.Contains("Core/Screen.cs:7  \"onClick\" in a string", output);
+        Assert.Contains("App/Program.cs:16  \"calc\" in a string", output);
 
         Assert.Equal(0, Dotnet(dir, "build Lab.slnx -nologo -v q -c Debug").Exit);
         Assert.Equal(0, Dotnet(dir, "build Lab.slnx -nologo -v q -c Release").Exit);

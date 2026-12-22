@@ -13,3 +13,5 @@ Console.WriteLine(new Piece().Change());
 Console.WriteLine("action " + new Lab.Core.Action().Call());
 Console.WriteLine("engine " + new Engine().Try());
 Console.WriteLine("screen " + new Screen().Press());
+var h = Type.GetType("Lab.Core.Helper, Core")!.GetMethod("calc", BindingFlags.NonPublic | BindingFlags.Static);
+Console.WriteLine("helper " + (h is null ? "null" : h.Invoke(null, null)));
