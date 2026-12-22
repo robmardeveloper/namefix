@@ -14,7 +14,14 @@ public sealed record Violation(DocumentId DocumentId, string File, int Line, int
     public int Start { get; set; } = Start;
 }
 
-public sealed record Outcome(string File, int Line, string OldName, string? NewName, string? Skipped);
+public sealed record Outcome(string File, int Line, string OldName, string? NewName, string? Skipped)
+{
+    /// <summary>Places the rename could not update, for example reflection by name: a person has to check them.</summary>
+    public List<Mention> Review { get; init; } = [];
+
+    /// <summary>Skipped because another rename already covered this declaration (an override, the other part of a partial).</summary>
+    public bool Covered { get; init; }
+}
 
 public static class Runner
 {
@@ -30,7 +37,10 @@ public static class Runner
 
         Console.WriteLine($"Loading {options.Path}");
         var original = await OpenAsync(workspace, options.Path);
-        foreach (var e in loadErrors.Distinct()) Console.WriteLine("  load warning: " + e);
+        // Restore reports vulnerable packages (NU1901-NU1904) as load failures, though the project loaded fine.
+        var vulnerable = loadErrors.Distinct().Count(IsVulnerabilityWarning);
+        foreach (var e in loadErrors.Distinct().Where(e => !IsVulnerabilityWarning(e))) Console.WriteLine("  load warning: " + e);
+        if (vulnerable > 0) Console.WriteLine($"  {vulnerable} package vulnerability warnings from restore (NU1901-NU1904), not shown.");
 
         var root = Path.GetDirectoryName(options.Path)!;
         var errorsBefore = await CompileErrorsAsync(original);
@@ -47,11 +57,13 @@ public static class Runner
         Console.WriteLine($"Found {violations.Count} naming rule violations in {CSharpProjects(original).Count()} C# projects.");
         if (violations.Count == 0) return 0;
 
-        var (solution, outcomes) = await FixAsync(original, violations, parts, options);
+        var index = await NameIndex.BuildAsync(original, root);
+        var (solution, outcomes) = await FixAsync(original, violations, parts, index, options);
 
         var errorsAfter = await CompileErrorsAsync(solution);
         var remaining = await FindViolationsAsync(solution, parts, root);
         Report(outcomes, remaining, errorsBefore, errorsAfter, options);
+        var review = outcomes.Count(o => o.NewName is not null && o.Review.Count > 0);
 
         if (!SameErrors(errorsBefore, errorsAfter))
         {
@@ -69,8 +81,11 @@ public static class Runner
             Console.WriteLine("Dry run: nothing was written.");
         }
 
-        return remaining.Count == 0 ? 0 : 2;
+        return remaining.Count == 0 && review == 0 ? 0 : 2;
     }
+
+    public static bool IsVulnerabilityWarning(string message) =>
+        Regex.IsMatch(message, @"\bNU190[1-4]\b") || message.Contains("github.com/advisories/GHSA-", StringComparison.OrdinalIgnoreCase);
 
     static async Task<Solution> OpenAsync(MSBuildWorkspace workspace, string path)
     {
@@ -110,24 +125,24 @@ public static class Runner
             .ToList();
     }
 
-    static async Task<(Solution, List<Outcome>)> FixAsync(Solution solution, List<Violation> violations, RoslynParts parts, Options options)
+    static async Task<(Solution, List<Outcome>)> FixAsync(Solution solution, List<Violation> violations, RoslynParts parts, NameIndex index, Options options)
     {
         var outcomes = new List<Outcome>();
         var pending = violations.ToList();
         for (var i = 0; i < pending.Count; i++)
         {
             var v = pending[i];
-            var (changed, newName, skipped) = await TryRenameAsync(solution, v, parts.Fixer, options.IncludePublic);
+            var (changed, newName, skipped, review) = await TryRenameAsync(solution, v, parts.Fixer, index, options.IncludePublic);
             if (changed is null)
             {
-                outcomes.Add(new Outcome(v.File, v.Line, v.OldName, null, skipped));
+                outcomes.Add(new Outcome(v.File, v.Line, v.OldName, null, skipped) { Covered = skipped == AlreadyRenamed });
                 if (options.Verbose) Console.WriteLine($"  skip {v.File}:{v.Line} {v.OldName}: {skipped}");
                 continue;
             }
 
             await ShiftPendingAsync(solution, changed, pending, i + 1);
             solution = changed;
-            outcomes.Add(new Outcome(v.File, v.Line, v.OldName, newName, null));
+            outcomes.Add(new Outcome(v.File, v.Line, v.OldName, newName, null) { Review = review });
             if (options.Verbose) Console.WriteLine($"  {v.File}:{v.Line} {v.OldName} -> {newName}");
         }
         return (solution, outcomes);
@@ -135,17 +150,39 @@ public static class Runner
 
     static readonly Regex QuotedName = new("'([^']+)'", RegexOptions.Compiled);
 
-    static async Task<(Solution? Changed, string? NewName, string? Skipped)> TryRenameAsync(Solution solution, Violation v, CodeFixProvider fixer, bool includePublic)
+    const string AlreadyRenamed = "already renamed with a related symbol";
+
+    static async Task<(Solution? Changed, string? NewName, string? Skipped, List<Mention> Review)> TryRenameAsync(
+        Solution solution, Violation v, CodeFixProvider fixer, NameIndex index, bool includePublic)
+    {
+        var (changed, newName, skipped, declared, start) = await RenameAsync(solution, v, fixer, index, includePublic);
+        if (changed is null) return (null, null, skipped, []);
+
+        var review = new List<Mention>();
+        if (declared is not null)
+        {
+            review.AddRange(await index.UsesByNameAsync(solution, declared, v.OldName));
+            if (!NameIndex.IsLocal(declared) && newName is not null)
+            {
+                var declarationStart = await ShiftedAsync(solution, changed, v.DocumentId, start);
+                review.AddRange(await index.NameOfUsesAsync(solution, changed, v.OldName, newName, v.DocumentId, declarationStart));
+            }
+        }
+        return (changed, newName ?? "?", null, review.Distinct().ToList());
+    }
+
+    static async Task<(Solution? Changed, string? NewName, string? Skipped, ISymbol? Declared, int Start)> RenameAsync(
+        Solution solution, Violation v, CodeFixProvider fixer, NameIndex index, bool includePublic)
     {
         var document = solution.GetDocument(v.DocumentId);
-        if (document is null) return (null, null, "document not found");
+        if (document is null) return (null, null, "document not found", null, 0);
         var tree = await document.GetSyntaxTreeAsync();
         var root = await tree!.GetRootAsync();
         var token = root.FindToken(v.Start);
         if (token.ValueText != v.OldName)
         {
             // Renamed already together with another symbol, for example an override with its base.
-            return (null, null, "already renamed with a related symbol");
+            return (null, null, AlreadyRenamed, null, 0);
         }
 
         var model = await document.GetSemanticModelAsync();
@@ -153,14 +190,24 @@ public static class Runner
         if (declared is not null && !includePublic && IsPublicSurface(declared))
         {
             // Public names can be read by serializers, reflection, bindings or other code outside the solution.
-            return (null, null, "public or protected, may be serialized or used outside the solution (--include-public to rename)");
+            return (null, null, "public or protected, may be serialized or used outside the solution (--include-public to rename)", null, 0);
+        }
+        if (declared is not null && Serialization.SerializedByName(declared) is { } attribute)
+        {
+            // The name is written into the data: renaming would change saved files and messages.
+            return (null, null, $"{attribute} writes it under its own name, renaming would change the data", null, 0);
+        }
+        if (declared is not null && await index.InactiveUseAsync(solution, declared, v.OldName) is { } inactive)
+        {
+            // Code left out by #if is not compiled, so the rename cannot update it and another configuration would break.
+            return (null, null, $"used in {inactive.What} at {inactive.File}:{inactive.Line}, the rename would not reach it", null, 0);
         }
 
         var diagnostic = Diagnostic.Create(v.Diagnostic.Descriptor, Location.Create(tree, token.Span), v.Diagnostic.Properties);
         var actions = new List<CodeAction>();
         await fixer.RegisterCodeFixesAsync(new CodeFixContext(document, diagnostic, (a, _) => actions.Add(a), CancellationToken.None));
         var action = actions.SelectMany(Flatten).FirstOrDefault();
-        if (action is null) return (null, null, "Roslyn offers no fix for this name");
+        if (action is null) return (null, null, "Roslyn offers no fix for this name", null, 0);
 
         var newName = QuotedName.Match(action.Title) is { Success: true } m ? m.Groups[1].Value : null;
         var operations = await action.GetOperationsAsync(CancellationToken.None);
@@ -169,16 +216,16 @@ public static class Runner
         {
             changed = await Renamer.RenameSymbolAsync(solution, declared, new SymbolRenameOptions(), newName);
         }
-        if (changed is null) return (null, null, "the fix produced no change");
+        if (changed is null) return (null, null, "the fix produced no change", null, 0);
 
         newName = await NameAtAsync(solution, changed, v.DocumentId, token.SpanStart) ?? newName;
         var newErrors = await NewErrorsAsync(solution, changed);
-        if (newErrors is not null) return (null, null, $"'{newName}' would not compile: {newErrors}");
-        return (changed, newName ?? "?", null);
+        if (newErrors is not null) return (null, null, $"'{newName}' would not compile: {newErrors}", null, 0);
+        return (changed, newName, null, declared, token.SpanStart);
     }
 
-    /// <summary>True when the name is visible outside its own type: declared public or protected,
-    /// or a parameter of such a method (callers can use it as a named argument).</summary>
+    /// <summary>True when the name can be used outside the solution: declared public or protected (a method only if
+    /// its type is public too), or a parameter of such a method (callers can use it as a named argument).</summary>
     public static bool IsPublicSurface(ISymbol symbol)
     {
         switch (symbol)
@@ -190,7 +237,21 @@ public static class Runner
             case IParameterSymbol or ITypeParameterSymbol:
                 return symbol.ContainingSymbol is { } owner && IsPublicSurface(owner);
         }
-        return symbol.DeclaredAccessibility is Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal;
+        // Serializers and bindings read properties and fields, even of internal types, but not methods. A method
+        // that nothing outside the assembly can reach is only called from the solution, and the rename updates those calls.
+        if (symbol is IMethodSymbol { MethodKind: MethodKind.Ordinary } && !VisibleOutside(symbol.ContainingType))
+            return false;
+        return IsPublicOrProtected(symbol);
+    }
+
+    static bool IsPublicOrProtected(ISymbol symbol) =>
+        symbol.DeclaredAccessibility is Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal;
+
+    static bool VisibleOutside(INamedTypeSymbol? type)
+    {
+        for (; type is not null; type = type.ContainingType)
+            if (!IsPublicOrProtected(type)) return false;
+        return true;
     }
 
     static IEnumerable<CodeAction> Flatten(CodeAction action) =>
@@ -277,10 +338,15 @@ public static class Runner
 
     static async Task<string?> NameAtAsync(Solution before, Solution after, DocumentId id, int start)
     {
-        var changes = await ChangesAsync(before, after);
-        var position = changes.TryGetValue(id, out var c) ? Shift(start, c) : start;
+        var position = await ShiftedAsync(before, after, id, start);
         var root = await after.GetDocument(id)!.GetSyntaxRootAsync();
         return root!.FindToken(position).ValueText;
+    }
+
+    static async Task<int> ShiftedAsync(Solution before, Solution after, DocumentId id, int start)
+    {
+        var changes = await ChangesAsync(before, after);
+        return changes.TryGetValue(id, out var c) ? Shift(start, c) : start;
     }
 
     public static async Task<Dictionary<string, int>> CompileErrorsAsync(Solution solution)
@@ -308,11 +374,23 @@ public static class Runner
         Dictionary<string, int> after, Options options)
     {
         var renamed = outcomes.Where(o => o.NewName is not null).ToList();
-        var skipped = outcomes.Where(o => o.Skipped is not null).ToList();
+        // Declarations renamed together with another one are not a problem, only noise in the list.
+        var skipped = outcomes.Where(o => o.Skipped is not null && (!o.Covered || options.Verbose)).ToList();
+        var review = renamed.Where(o => o.Review.Count > 0).ToList();
 
         Console.WriteLine();
         Console.WriteLine($"Renamed ({renamed.Count}):");
         foreach (var o in renamed) Console.WriteLine($"  {o.File}:{o.Line}  {o.OldName} -> {o.NewName}");
+        if (review.Count > 0)
+        {
+            Console.WriteLine($"Renamed, check by hand ({review.Count}): the old name is still used where the compiler cannot see it");
+            foreach (var o in review)
+            {
+                Console.WriteLine($"  {o.File}:{o.Line}  {o.OldName} -> {o.NewName}");
+                foreach (var m in o.Review.Take(5)) Console.WriteLine($"    {m.File}:{m.Line}  {m.What}");
+                if (o.Review.Count > 5) Console.WriteLine($"    and {o.Review.Count - 5} more");
+            }
+        }
         if (skipped.Count > 0)
         {
             Console.WriteLine($"Not renamed ({skipped.Count}):");
@@ -328,7 +406,6 @@ public static class Runner
         Console.WriteLine();
         Console.WriteLine($"Compile errors before: {total(before)}, after: {total(after)}"
             + (SameErrors(before, after) ? " (same in every project)" : " (DIFFERENT)"));
-        _ = options;
     }
 
     static string Relative(string root, string? path) =>

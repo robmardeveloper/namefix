@@ -27,6 +27,12 @@ public class PublicSurfaceTests
         internal class Hidden
         {
             public int shownButInternalType { get; set; }
+            public void callMe(int argOfInternal) { }
+        }
+
+        internal interface IAction
+        {
+            string doIt();
         }
 
         public record Person(string name);
@@ -74,6 +80,10 @@ public class PublicSurfaceTests
     [InlineData("work")]
     [InlineData("privateArg")]
     [InlineData("Hidden")]
+    // Methods of internal types: no serializer reads them and only the solution can call them.
+    [InlineData("callMe")]
+    [InlineData("argOfInternal")]
+    [InlineData("doIt")]
     public void Names_only_visible_inside_the_solution_are_renamed(string name) =>
         Assert.False(Runner.IsPublicSurface(Declared(name)));
 }

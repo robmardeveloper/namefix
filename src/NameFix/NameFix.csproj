@@ -6,7 +6,18 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>NameFix</RootNamespace>
     <AssemblyName>namefix</AssemblyName>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>namefix</ToolCommandName>
+    <PackageId>namefix</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>robmardeveloper</Authors>
+    <Description>Fixes every naming rule violation of your .editorconfig (IDE1006) across a whole C# solution, and keeps a rename only if the code still compiles.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Build.Locator" Version="1.11.2" />
     <!-- MSBuild itself comes from the installed SDK at run time (MSBuildLocator). -->

@@ -20,7 +20,9 @@ public static class Program
                 Renames every symbol that breaks a naming rule of your .editorconfig (IDE1006),
                 with all its references, and keeps a rename only if the code still compiles.
                 Public and protected names are listed but not renamed unless --include-public.
-                Exit code: 0 nothing left to fix, 2 some names need review, 1 error.
+                Names that a serializer writes, or that code left out by #if still uses, are not renamed.
+                Renames whose old name is still used by reflection, dynamic or nameof are listed to check by hand.
+                Exit code: 0 every name renamed and nothing to check, 2 some names not renamed or to check, 1 error.
                 """);
             return 1;
         }
